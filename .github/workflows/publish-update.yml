@@ -1,0 +1,169 @@
+# Puts a release on an update channel. Run by hand from the Actions tab once
+# the release's files are uploaded to a release here (tag v<version>) and
+# its notes are written above a "---" line.
+#
+# Signs the update manifest for the chosen channel and puts it on this
+# repository's GitHub Pages site, where every copy of Dental Macros looks
+# for updates. Promoting a beta to stable is the same run with channel
+# "stable"; a staged rollout is the same run again with a higher
+# percentage. The same job is used, unchanged but for the names, by all
+# three TasinaTech releases repositories.
+#
+# Needs, under Settings -> Secrets and variables -> Actions:
+#   secret    UPDATE_SIGNING_KEY       the manifest signing key (PKCS#8, base64)
+#   variable  UPDATE_SIGNING_KEY_ID    its name in tools/update_keys.h
+
+name: Publish update
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, e.g. 0.9.11-beta or 1.0.0
+        required: true
+      channel:
+        description: Channel
+        type: choice
+        options: [beta, stable]
+        default: beta
+      rollout:
+        description: Percent of automatic checks offered it (a manual check always is)
+        required: true
+        default: '100'
+      publisher_change:
+        description: The publisher changed on purpose - publish even though copies signed by the old one will refuse it (they install by hand once)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # push the manifest to gh-pages
+
+# One change to the channel at a time, never cancelled half way.
+concurrency:
+  group: update-channel
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      # Inputs reach scripts only through the environment, never pasted into
+      # the script text.
+      VERSION: ${{ inputs.version }}
+      CHANNEL: ${{ inputs.channel }}
+      ROLLOUT: ${{ inputs.rollout }}
+      KEY_ID: ${{ vars.UPDATE_SIGNING_KEY_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the inputs and settings
+        shell: pwsh
+        env:
+          HAS_KEY: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+        run: |
+          if ($env:VERSION -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9a-z][0-9a-z.]*)?$') { throw "'$env:VERSION' is not a version like 0.9.11-beta or 1.0.0." }
+          if ($env:ROLLOUT -notmatch '^\d{1,3}$' -or [int]$env:ROLLOUT -gt 100) { throw 'The rollout must be 0 to 100.' }
+          if ($env:CHANNEL -eq 'stable' -and $env:VERSION -like '*-*') { throw 'A pre-release cannot go on the stable channel.' }
+          if ($env:HAS_KEY -ne 'true') { throw 'The secret UPDATE_SIGNING_KEY is not set.' }
+          if (-not $env:KEY_ID) { throw 'The variable UPDATE_SIGNING_KEY_ID is not set.' }
+
+      - name: Fetch the release
+        shell: pwsh
+        run: |
+          $tag = "v$env:VERSION"
+          $rel = gh release view $tag --json isDraft,body | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw "There is no release $tag here. Upload its files first." }
+          if ($rel.isDraft) { throw "Release $tag is still a draft. Publish it first." }
+          gh release download $tag --dir dist --pattern "DentalMacros-Setup-$env:VERSION.exe" --pattern "DentalMacros-$env:VERSION.zip"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($f in "DentalMacros-Setup-$env:VERSION.exe", "DentalMacros-$env:VERSION.zip") {
+            if (-not (Test-Path "dist/$f")) { throw "Release $tag has no $f." }
+          }
+          # The notes are the release text above its first "---" line.
+          $notes = ($rel.body -split '(?m)^---\s*$')[0].Trim()
+          if (-not $notes) { throw "Release $tag has no notes. Write them in the release first." }
+          Set-Content notes.txt $notes -Encoding utf8NoBOM
+
+      # Dental Macros installs only an update validly signed, with a
+      # timestamp, by the same publisher as itself: publishing anything else
+      # would only show every customer an error.
+      - name: Check the signatures
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath "dist/DentalMacros-Setup-$env:VERSION.exe"
+          if ($sig.Status -ne 'Valid') { throw "The installer is not validly signed ($($sig.Status))." }
+          if (-not $sig.TimeStamperCertificate) { throw 'The installer is signed without a timestamp.' }
+          # The portable zip's program is run by copies that update from the
+          # zip, so it must be signed the same way.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/DentalMacros-$env:VERSION.zip").Path)
+          try {
+            $entry = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq 'DentalMacros/DentalMacros.exe' })
+            if ($entry.Count -ne 1) { throw 'The zip does not hold exactly one DentalMacros/DentalMacros.exe.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], "$env:RUNNER_TEMP/zip-program.exe", $true)
+          } finally { $zip.Dispose() }
+          $inner = Get-AuthenticodeSignature -LiteralPath "$env:RUNNER_TEMP/zip-program.exe"
+          if ($inner.Status -ne 'Valid' -or -not $inner.TimeStamperCertificate) { throw "The program in the zip is not validly signed with a timestamp ($($inner.Status))." }
+          if ($inner.SignerCertificate.Subject -cne $sig.SignerCertificate.Subject) { throw 'The program in the zip and the installer are signed by different publishers.' }
+          "Signed by $($sig.SignerCertificate.Subject)"
+          $sig.SignerCertificate.Subject | Set-Content subject.txt
+
+      - name: Fetch the channel
+        shell: pwsh
+        run: |
+          git fetch --depth 1 origin gh-pages
+          if ($LASTEXITCODE) { throw 'There is no gh-pages branch.' }
+          git worktree add pages origin/gh-pages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # Will the copies already out there accept it? They compare the
+      # update's publisher with their own, which is the publisher of the
+      # installer they came from.
+      - name: Check the copies in the field accept it
+        shell: pwsh
+        env:
+          PUBLISHER_CHANGE: ${{ inputs.publisher_change }}
+        run: |
+          $new = (Get-Content subject.txt -Raw).Trim()
+          foreach ($ch in 'stable', 'beta') {
+            $m = "pages/channels/$ch.json"
+            if (-not (Test-Path $m)) { "No $ch channel yet."; continue }
+            $live = (./tools/update-manifest.ps1 -Verify -InFile $m -Channel $ch -KeysFile tools/update_keys.h).Version
+            if ($live -eq $env:VERSION) { "$ch is already on $live."; continue }
+            $dir = Join-Path $env:RUNNER_TEMP "field-$ch"
+            gh release download "v$live" --dir $dir --pattern "DentalMacros-Setup-$live.exe" --clobber
+            if ($LASTEXITCODE) { throw "Could not fetch the installer of $live, the version on $ch." }
+            $old = (Get-AuthenticodeSignature -LiteralPath "$dir/DentalMacros-Setup-$live.exe").SignerCertificate.Subject
+            if ($old -cne $new) {
+              $why = "Dental Macros $live (on $ch) accepts only updates signed as '$old', and this one is signed as '$new'."
+              if ($env:PUBLISHER_CHANGE -ne 'true') { throw $why }
+              "::warning::$why Published anyway (publisher_change): those copies need the new version installed by hand."
+              continue
+            }
+            "$ch ($live) accepts it."
+          }
+
+      - name: Sign the manifest
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          New-Item -ItemType Directory pages/channels -Force | Out-Null
+          ./tools/update-manifest.ps1 -Create -KeyId $env:KEY_ID -Version $env:VERSION `
+            -Channel $env:CHANNEL -Dist dist -NotesFile notes.txt -RolloutPercent ([int]$env:ROLLOUT) `
+            -KeysFile tools/update_keys.h -OutFile "out-$env:CHANNEL.json" -Current "pages/channels/$env:CHANNEL.json" | Format-List
+
+      - name: Publish the manifest
+        shell: pwsh
+        run: |
+          Copy-Item "out-$env:CHANNEL.json" "pages/channels/$env:CHANNEL.json" -Force
+          New-Item pages/.nojekyll -ItemType File -Force | Out-Null
+          git -C pages add -A
+          git -C pages -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" `
+            commit -m "$env:CHANNEL $env:VERSION, $env:ROLLOUT% rollout"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C pages push origin HEAD:gh-pages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "Published: https://tasinatech.github.io/dentalmacros-releases/channels/$env:CHANNEL.json"

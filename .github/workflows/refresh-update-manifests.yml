@@ -1,0 +1,61 @@
+# Signs each channel's manifest again with a new expiry date, so it never
+# expires while the channel is quiet. A manifest is valid for 30 days and
+# this runs weekly; Dental Macros refuses an expired one.
+
+name: Refresh update manifests
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-channel
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      KEY_ID: ${{ vars.UPDATE_SIGNING_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Fetch the channels
+        shell: pwsh
+        run: |
+          git fetch --depth 1 origin gh-pages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git worktree add pages origin/gh-pages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Sign them again
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:KEY_ID) { throw 'The variable UPDATE_SIGNING_KEY_ID is not set.' }
+          $found = 0
+          foreach ($ch in 'stable', 'beta') {
+            $m = "pages/channels/$ch.json"
+            if (-not (Test-Path $m)) { continue }
+            ./tools/update-manifest.ps1 -Refresh -KeyId $env:KEY_ID -InFile $m -OutFile $m -KeysFile tools/update_keys.h | Format-List
+            $found++
+          }
+          "Refreshed $found channel(s)."
+
+      - name: Publish
+        shell: pwsh
+        run: |
+          git -C pages add -A
+          git -C pages diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { 'Nothing to publish.'; exit 0 }
+          git -C pages -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" `
+            commit -m "Refresh manifests"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C pages push origin HEAD:gh-pages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
