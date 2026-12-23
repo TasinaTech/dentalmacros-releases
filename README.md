@@ -5,7 +5,7 @@ Installers for Dental Macros, the macro keypad program for dental offices, from 
 **Download the newest version:** [Releases](https://github.com/TasinaTech/dentalmacros-releases/releases/latest).
 Take `DentalMacros-Setup-<version>.exe` (the installer). The `DentalMacros-<version>.zip` is a portable copy that runs without installing.
 
-Dental Macros needs a licence key. Support: support@tasina.tech,
+Dental Macros needs a license key. Support: support@tasina.tech,
 https://tasina.tech.
 
 ## What else is here
